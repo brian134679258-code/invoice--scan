@@ -13,7 +13,14 @@ header{display:flex;align-items:center;justify-content:space-between;padding:10p
 h1{font-size:19px;margin:0}
 button{font:inherit;border:0;border-radius:10px;padding:11px 16px;background:#e0e5e1;color:#1d2421;min-height:44px}
 button.main{background:#17634a;color:#fff;font-weight:600}
-#cam{position:relative;background:#111;height:46vh;overflow:hidden}
+#opt{padding:0 16px 10px;display:grid;gap:8px}
+#color{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#color [data-c=red][aria-pressed=true]{background:#c62828;color:#fff;font-weight:600}
+#color [data-c=blue][aria-pressed=true]{background:#1c4fc4;color:#fff;font-weight:600}
+#opt label{display:flex;align-items:center;gap:10px;margin:0}
+select{font:inherit;flex:1;min-height:44px;padding:8px;border:1px solid #9aa59f;border-radius:8px;background:#fff;color:inherit}
+li .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
+#cam{position:relative;background:#111;height:40vh;overflow:hidden}
 video{width:100%;height:100%;object-fit:cover;display:block}
 #start{position:absolute;inset:0;margin:auto;width:180px;height:54px}
 #torch{position:absolute;right:12px;bottom:12px}
@@ -34,6 +41,12 @@ input{font:inherit;width:100%;padding:10px;border:1px solid #9aa59f;border-radiu
 </head>
 <body>
 <header><h1>發票掃描</h1><button id="openSet">設定</button></header>
+<div id="opt">
+  <div id="color" role="group" aria-label="發票種類">
+    <button data-c="red">紅・A4 列印</button><button data-c="blue">藍・現場印</button>
+  </div>
+  <label>存到<select id="period"></select></label>
+</div>
 <div id="cam">
   <video id="v" playsinline muted></video>
   <button id="start" class="main">開始掃描</button>
@@ -47,7 +60,6 @@ input{font:inherit;width:100%;padding:10px;border:1px solid #9aa59f;border-radiu
   <form id="setForm">
     <label>接收程式網址<input id="url" type="url" required placeholder="https://script.google.com/macros/s/…/exec"></label>
     <label>連線金鑰<input id="key" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <label>掃描者（可不填）<input id="who" maxlength="30"></label>
     <p id="setMsg" role="alert"></p>
     <div class="row"><button type="button" id="cancel">取消</button><button class="main" id="save">測試並儲存</button></div>
   </form>
@@ -59,6 +71,8 @@ const $ = id => document.getElementById(id);
 function load(k, d) { try { return JSON.parse(localStorage.getItem('inv_' + k)) ?? d; } catch { return d; } }
 function save(k, v) { try { localStorage.setItem('inv_' + k, JSON.stringify(v)); return true; } catch { return false; } }
 let conf = load('conf', {}), queue = load('queue', []), hist = load('hist', []);
+let color = load('color', 'red'), periods = load('periods', []), choice = load('choice', '');
+let ready = false;   // 確認過 Code.gs 是新版才上傳
 
 /* ---------- 解析電子發票 QR code ---------- */
 const HEAD = /^[A-Z]{2}\d{8}\d{7}(?:\d{4}| {4})[0-9A-Fa-f]{16}\d{16}/;
@@ -75,7 +89,7 @@ function parseInvoice(left, right) {
     number: h.slice(0, 10), date: `${y}-${m}-${d}`, random: h.slice(17, 21).trim(),
     sales: parseInt(h.slice(21, 29), 16), total: parseInt(h.slice(29, 37), 16),
     buyer: h.slice(37, 45) === '00000000' ? '' : h.slice(37, 45), seller: h.slice(45, 53),
-    items: '', note: ''
+    names: '', note: ''
   };
   inv.id = inv.number + '-' + inv.date;
   // 77 碼之後： :自行使用區:本碼品項數:總品項數:編碼:品名:數量:單價...
@@ -99,8 +113,8 @@ function parseInvoice(left, right) {
   } catch { inv.note = '品項無法解讀'; return inv; }
   const p = text.split(':').map(s => s.trim()), out = [];
   for (let i = 0; i + 2 < p.length && (!count || out.length < count); i += 3)
-    if (p[i]) out.push(`${p[i]} x${p[i + 1]} @${p[i + 2]}`);
-  inv.items = out.join('；');
+    if (p[i]) out.push(p[i]);
+  inv.names = out.slice(0, 3).join('、') + (out.length > 3 ? ` 等${out.length}項` : '');
   if (count > out.length) inv.note = `品項不完整（${out.length}/${count}）`;
   return inv;
 }
@@ -114,15 +128,17 @@ function beep(hz) {
   o.start(); o.stop(audio.currentTime + .12);
 }
 function say(t, c = '') { $('msg').textContent = t; $('msg').className = c; }
-const LABEL = { wait: '等待上傳', added: '已存入', dup: '表裡已有', bad: '資料有誤' };
+const LABEL = { wait: '等待上傳', added: '已存入', dup: '表裡已有', bad: '資料有誤', unsorted: '放到' };
 function render() {
   $('sync').textContent = queue.length ? `還有 ${queue.length} 張等待上傳` : (hist.length ? '全部上傳完成' : '');
   $('clear').hidden = !hist.some(h => h.status !== 'wait');
   $('list').replaceChildren(...hist.slice(0, 50).map(h => {
     const li = document.createElement('li'), a = document.createElement('div'), b = document.createElement('div');
     const s1 = document.createElement('small'), s2 = document.createElement('small');
-    a.textContent = h.number; s1.textContent = h.date + (h.note ? '　' + h.note : ''); a.append(s1);
-    b.textContent = '$' + h.total.toLocaleString(); s2.textContent = LABEL[h.status]; b.append(s2);
+    const dot = document.createElement('span'); dot.className = 'dot';
+    dot.style.background = h.color === 'blue' ? '#1c4fc4' : '#c62828';
+    s1.textContent = [h.date, h.period, h.info || h.note].filter(Boolean).join('　'); a.append(dot, h.number, s1);
+    b.textContent = '$' + h.total.toLocaleString(); s2.textContent = LABEL[h.status] + (h.store ? ' ' + h.store : ''); b.append(s2);
     li.append(a, b); return li;
   }));
 }
@@ -143,7 +159,22 @@ async function post(c, data) {
     headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
   let j; try { j = JSON.parse(await r.text()); } catch { throw Error('網址不對，或部署時沒有選「所有人」'); }
   if (!j.ok) throw Error(ERR[j.error] || '接收程式發生錯誤');
-  return j.results;
+  if (!(j.v >= 2)) throw Error('Code.gs 還是舊版，請換新版並重新部署');
+  if (j.periods) { periods = j.periods; save('periods', periods); drawOptions(); }
+  return j;
+}
+function drawOptions() {
+  if (choice && !periods.includes(choice)) { choice = ''; save('choice', ''); }
+  $('color').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.c === color));
+  $('period').replaceChildren(...(periods.length ? periods : ['']).map((p, i) =>
+    new Option(p ? p + (i ? '' : '（最新）') : '尚未連線', i ? p : '')));
+  $('period').value = choice === periods[0] ? '' : choice;
+}
+$('color').onclick = e => { const c = e.target.dataset.c; if (c) { color = c; save('color', c); drawOptions(); } };
+$('period').onchange = e => { choice = e.target.value; save('choice', choice); };
+async function check() {
+  if (!conf.url || ready) return;
+  await post(conf, { ping: true }); ready = true;
 }
 let busy = false;
 async function flush() {
@@ -151,15 +182,21 @@ async function flush() {
   busy = true;
   let ok = false;
   try {
-    const res = await post(conf, { items: queue.slice(0, 50) });
-    const done = new Map(res.map(r => [r.id, r.status]));
+    await check();
+    const res = (await post(conf, { items: queue.slice(0, 10) })).results;
+    const done = new Map(res.map(r => [r.id, r]));
     queue = queue.filter(q => !done.has(q.id));
-    hist.forEach(h => { if (h.status === 'wait' && done.has(h.id)) h.status = done.get(h.id); });
+    hist.forEach(h => {
+      const r = h.status === 'wait' && done.get(h.id);
+      if (r) Object.assign(h, { status: r.status, store: r.store, info: r.info });
+    });
     save('queue', queue); save('hist', hist);
     ok = done.size > 0;
     const dup = res.find(r => r.status === 'dup');
-    if (dup) say(`${dup.id.slice(0, 10)} 表裡已經有了，沒有重複存`, 'warn');
-    if (res.some(r => r.status === 'bad')) say('沒有存入：請確認 Code.gs 已換成新版並重新部署，再掃一次', 'err');
+    if (dup) say(`${dup.id.slice(0, 10)} 在「${dup.store}」已經有了，沒有重複存`, 'warn');
+    const odd = res.find(r => r.info && (r.status === 'added' || r.status === 'unsorted'));
+    if (odd) say(`${odd.id.slice(0, 10)}：${odd.info}`, 'warn');
+    if (res.some(r => r.status === 'bad')) say('資料有誤，沒有存入，請手動輸入這張', 'err');
     render();
   } catch (e) {
     render();
@@ -174,11 +211,11 @@ setInterval(flush, 20000);
 const seenAt = new Map();
 const pend = new Map();
 function accept(inv) {
-  inv.time = Date.now(); inv.who = conf.who || '';
+  inv.time = Date.now(); inv.color = color; inv.period = choice || periods[0] || '';
   if (queue.some(q => q.id === inv.id)) { say(`${inv.number} 剛剛掃過了`, 'warn'); return; }
   queue.push(inv);
   const stored = save('queue', queue);
-  hist = [{ id: inv.id, number: inv.number, date: inv.date, total: inv.total, note: inv.note, status: 'wait' },
+  hist = [{ id: inv.id, number: inv.number, date: inv.date, total: inv.total, note: inv.note, color, period: inv.period, status: 'wait' },
     ...hist.filter(h => h.id !== inv.id)].slice(0, 200);
   save('hist', hist);
   if (stored) say(`${inv.number}　$${inv.total.toLocaleString()}`, 'ok');
@@ -263,24 +300,26 @@ $('start').onclick = start;
 
 /* ---------- 設定 ---------- */
 function openSettings() {
-  $('url').value = conf.url || ''; $('key').value = conf.key || ''; $('who').value = conf.who || '';
+  $('url').value = conf.url || ''; $('key').value = conf.key || '';
   $('setMsg').textContent = ''; $('set').showModal();
 }
 $('openSet').onclick = openSettings;
 $('cancel').onclick = () => $('set').close();
 $('setForm').onsubmit = async e => {
   e.preventDefault();
-  const c = { url: $('url').value.trim(), key: $('key').value.trim(), who: $('who').value.trim() };
+  const c = { url: $('url').value.trim(), key: $('key').value.trim() };
   if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(c.url)) { $('setMsg').textContent = '網址應該是 script.google.com 開頭、/exec 結尾'; return; }
   $('save').disabled = true; $('setMsg').textContent = '測試連線中…';
   try {
-    await post(c, { ping: true });
-    conf = c; save('conf', c); $('set').close(); say('連線成功，可以開始掃描', 'ok'); flush();
+    const j = await post(c, { ping: true });
+    if (!j.stores.length) throw Error('連得上，但找不到店家分頁：第 1 列標題要有 8 碼統編');
+    if (!periods.length) throw Error('連得上，但找不到「115年11-12月」這種期別區塊');
+    conf = c; save('conf', c); ready = true; $('set').close(); say(`連線成功，找到 ${j.stores.length} 家店`, 'ok'); flush();
   } catch (err) {
     $('setMsg').textContent = err instanceof TypeError ? '連不上，請檢查網址、網路和部署權限' : err.message;
   } finally { $('save').disabled = false; }
 };
-render(); flush();
+render(); drawOptions(); check().then(flush).catch(e => { if (!(e instanceof TypeError)) say(e.message, 'err'); });
 </script>
 </body>
 </html>
